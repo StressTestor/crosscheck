@@ -1,0 +1,53 @@
+# Temporary, on this branch only. Runs the merged PR 4 to 7 code on macOS and
+# compares it with main. Not for merging.
+name: macos-check
+
+on:
+  push:
+    branches: [claude/loving-archimedes-uue0k3]
+
+permissions: {}
+
+jobs:
+  mac:
+    name: macOS (python ${{ matrix.python }})
+    runs-on: macos-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Suites, merged and main, without and with gitleaks
+        run: |
+          set -euo pipefail
+          BASE="$(cd .. && pwd)/base"
+          git worktree add -q "$BASE" 5e1b2a8f7d4645f9ea54bb7a30856b585a322d2a
+          suite() {  # label, tree, extra PATH
+            (cd "$2" && PATH="$3$PATH" python3 -W ignore -m unittest discover -s tests -t . > "$RUNNER_TEMP/$1.txt" 2>&1) || true
+            cat "$RUNNER_TEMP/$1.txt"
+            echo "::notice title=suite $1::$(grep -E '^(Ran|OK|FAILED|FAIL:|ERROR:)' "$RUNNER_TEMP/$1.txt" | tr '\n' ' ')"
+          }
+          uname -msr
+          suite merged-no-scanners "$PWD" ""
+          suite main-no-scanners "$BASE" ""
+          mkdir -p "$RUNNER_TEMP/gl"
+          cd "$RUNNER_TEMP/gl"
+          curl -fsSL -o g.tgz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_darwin_arm64.tar.gz
+          echo "b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5  g.tgz" | shasum -a 256 -c -
+          tar -xzf g.tgz gitleaks
+          cd - > /dev/null
+          suite merged-gitleaks "$PWD" "$RUNNER_TEMP/gl:"
+          suite main-gitleaks "$BASE" "$RUNNER_TEMP/gl:"
+      - name: Before and after on macOS
+        if: ${{ !cancelled() }}
+        run: PATH="$RUNNER_TEMP/gl:$PATH" python3 .github/macos_check.py ../base
