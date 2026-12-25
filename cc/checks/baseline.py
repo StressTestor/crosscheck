@@ -108,6 +108,14 @@ def _ignored_snapshot(repo: str) -> dict | None:
 
 # Failure-name extraction, per ecosystem. First pattern that yields hits wins.
 # Deliberately conservative: a name we cannot parse is better than a wrong set.
+#
+# These run over whatever the suite printed, after the suite timeout has already
+# been spent, so each must stay linear on hostile output. Leading indentation is
+# `[^\S\n]*`, not `\s*`: `\s*` crosses newlines, so a run of N blank lines was
+# rescanned from every line start - 16 KB of newlines took over a second. The
+# line holding the marker has its own `^`, so the shorter form finds the same
+# matches.
+_UNITTEST_RE = re.compile(r"^(?:FAIL|ERROR):\s+(\S+\s*\([^)]+\))", re.M)
 _PATTERNS = [
     # pytest:  FAILED tests/test_x.py::test_y - AssertionError
     # The `[^\s(]` first char is load-bearing: unittest ends its run with
@@ -116,19 +124,30 @@ _PATTERNS = [
     # 2 failures vs 1 would report a fabricated "introduced" failure. >:[
     re.compile(r"^(?:FAILED|ERROR)\s+([^\s(]\S*)(?:\s+-.*)?$", re.M),
     # unittest: FAIL: test_y (tests.test_x.Klass)
-    re.compile(r"^(?:FAIL|ERROR):\s+(\S+\s*\([^)]+\))", re.M),
+    _UNITTEST_RE,
     # go test:  --- FAIL: TestThing (0.00s)
-    re.compile(r"^\s*---\s+FAIL:\s+(\S+)", re.M),
+    re.compile(r"^[^\S\n]*---\s+FAIL:\s+(\S+)", re.M),
     # cargo:    test module::thing ... FAILED   /  failures:\n    module::thing
     re.compile(r"^test\s+(\S+)\s+\.\.\.\s+FAILED", re.M),
     # jest/vitest: ✕ name   or   × name
-    re.compile(r"^\s*[✕×]\s+(.+?)(?:\s+\(\d+\s*ms\))?$", re.M),
+    # `(?<!\s)` lets the duration suffix start only at the head of a run of
+    # spaces. The lazy name reaches the head first anyway, so nothing is lost
+    # except the retry from every space in the run.
+    re.compile(r"^[^\S\n]*[✕×]\s+(.+?)(?:(?<!\s)\s+\(\d+\s*ms\))?$", re.M),
 ]
+
+
+def _findall(pat: re.Pattern, text: str) -> list[str]:
+    if pat is _UNITTEST_RE:
+        # Every match ends in ")", so text past the last one cannot hold a match.
+        # Without the cut, each unclosed "(" scans to the end of the output.
+        return pat.findall(text, 0, text.rfind(")") + 1)
+    return pat.findall(text)
 
 
 def parse_failures(text: str) -> set[str]:
     for pat in _PATTERNS:
-        hits = {m.strip() for m in pat.findall(text) if m and m.strip()}
+        hits = {m.strip() for m in _findall(pat, text) if m and m.strip()}
         if hits:
             return hits
     return set()

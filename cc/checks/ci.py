@@ -38,7 +38,9 @@ CHECK = "ci"
 # correctly-hardened workflow as unpinned. XX
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 # `uses: owner/repo@ref` (with optional subpath). Docker/local refs are skipped.
-_USES_RE = re.compile(r"^\s*-?\s*uses:\s*['\"]?([^'\"\s#]+)['\"]?")
+# The second `\s*` belongs to the dash: two adjacent `\s*` split a long run of
+# spaces every possible way before giving up on the line.
+_USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*['\"]?([^'\"\s#]+)['\"]?")
 _PERMS_RE = re.compile(r"^\s*permissions:\s*(.*)$")
 # actionlint -oneline emits `path:line:col: message [rule]`. Anything else on
 # that stream is actionlint talking about itself, not about the workflow.
@@ -54,7 +56,8 @@ _ANSI_RE = re.compile(r"\x1b(?:\[[0-9;]*m|\]8;;[^\x07\x1b]*(?:\x07|\x1b\\))")
 # "No findings to report" / "N findings (...)" summary. Output with neither
 # is a scanner whose output format we no longer understand - crediting it
 # would silently drop findings, which is exactly what the color bug did.
-_ZDONE_RE = re.compile(r"(?m)^\s*(?:No findings to report|\d+\s+findings?\b)")
+# `[^\S\n]*` and not `\s*`, so blank lines are not rescanned from each `^`.
+_ZDONE_RE = re.compile(r"(?m)^[^\S\n]*(?:No findings to report|\d+\s+findings?\b)")
 
 
 def _workflow_files(repo: str) -> list[str]:

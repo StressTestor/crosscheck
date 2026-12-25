@@ -67,6 +67,65 @@ class TestParseFailures(unittest.TestCase):
         self.assertEqual(len(introduced), 1)
         self.assertTrue(any("test_b" in i for i in introduced), introduced)
 
+    def _parses(self, cases):
+        for out, want in cases:
+            with self.subTest(out=out):
+                self.assertEqual(baseline.parse_failures(out), want)
+
+    def test_unittest_parens(self):
+        # The search stops at the last ")". Names that end there, span a line,
+        # or are followed by an unclosed "(" must all come out unchanged.
+        self._parses([
+            ("FAIL: test_a (m.K)", {"test_a (m.K)"}),
+            ("FAIL: test_a (m.K)\nERROR: test_b (m.K", {"test_a (m.K)"}),
+            ("FAIL: test_a (m\n.K)\n", {"test_a (m\n.K)"}),
+            ("FAIL: test_a ((m.K)", {"test_a ((m.K)"}),
+            ("FAIL: test_a ()\nFAIL: test_b (m.K) (x", {"test_b (m.K)"}),
+            ("FAIL: test_a (m.K", set()),
+            ("FAIL: test_a", set()),
+        ])
+
+    def test_go_indentation(self):
+        self._parses([
+            ("\n\n \n\t--- FAIL: TestA/sub (0.00s)\n", {"TestA/sub"}),
+            ("--- FAIL: TestA (0.00s)\n\n    --- FAIL: TestA/b (0.00s)", {"TestA", "TestA/b"}),
+            ("---\n\nFAIL: TestA", {"TestA"}),
+            ("x --- FAIL: TestA (0.00s)", set()),
+        ])
+
+    def test_jest_names_and_durations(self):
+        self._parses([
+            ("\n\n  ✕ adds (5 ms)\n", {"adds"}),
+            ("× adds   (12ms)", {"adds"}),
+            ("✕ adds", {"adds"}),
+            ("✕ a   b  (5 ms)", {"a   b"}),
+            ("✕ waits (5 ms) twice (7 ms)", {"waits (5 ms) twice"}),
+            ("✕ (5 ms)", {"(5 ms)"}),
+            ("✕ adds\n   (5 ms)\n✕ subs", {"adds", "subs"}),
+            ("✕ adds (5 ms) \n", {"adds (5 ms)"}),
+            ("x ✕ adds", set()),
+            ("✕  \n \n", set()),
+        ])
+
+    def test_hostile_output_parses_in_linear_time(self):
+        # The suite timeout does not cover parsing. Each of these took 15 seconds
+        # or more when the patterns were quadratic and takes milliseconds now,
+        # so the bound can be loose. CPU time, so a loaded runner cannot fail it.
+        n = 64_000
+        for name, out, want in (
+            ("blank lines", "\n" * (4 * n), set()),
+            ("whitespace lines", " \n" * n, set()),
+            ("unclosed parens", "FAIL: " + "(" * (4 * n), set()),
+            ("unclosed parens on many lines", "FAIL: a (\n" * n, set()),
+            ("spaces inside a jest name", "✕ a" + " " * n + "b", {"a" + " " * n + "b"}),
+        ):
+            with self.subTest(name):
+                start = time.process_time()
+                got = baseline.parse_failures(out)
+                spent = time.process_time() - start
+                self.assertTrue(got == want, f"wrong names for {name}")
+                self.assertLess(spent, 3.0)
+
 
 def _git(d, *a):
     subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)
