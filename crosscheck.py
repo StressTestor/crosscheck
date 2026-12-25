@@ -76,6 +76,9 @@ def build_parser() -> argparse.ArgumentParser:
     b = _sub("baseline", help="dirty-vs-clean failing-set diff: settle 'that failure is pre-existing'")
     b.add_argument("repo")
     b.add_argument("--timeout", type=int, default=900)
+    b.add_argument("--leftover-grace", type=int, default=baseline.LEFTOVER_GRACE, metavar="SECONDS",
+                   help="once the suite exits, how long a process it left holding its output may stay "
+                        "silent before baseline gives up (default %(default)s)")
     b.add_argument("suite", nargs=argparse.REMAINDER, help="-- <suite command>")
 
     pb = _sub("pr-branch", help="catch replayed/stray commits before you push")
@@ -135,7 +138,7 @@ def build_parser() -> argparse.ArgumentParser:
 def dispatch(a) -> list[Result]:
     if a.cmd == "baseline":
         argv = [x for x in (a.suite or []) if x != "--"]
-        return [baseline.check(_p(a.repo), argv, timeout=a.timeout)]
+        return [baseline.check(_p(a.repo), argv, timeout=a.timeout, leftover_grace=a.leftover_grace)]
     if a.cmd == "pr-branch":
         return [prbranch.check(_p(a.repo), a.branch, a.remote, a.base, a.max_commits)]
     if a.cmd == "ci":
