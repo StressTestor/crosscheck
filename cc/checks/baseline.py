@@ -43,11 +43,12 @@ from .. import gitutil as G
 
 CHECK = "baseline"
 
-# Seconds to wait for the suite's output pipe to close after the suite itself
-# has exited. Long enough for an honest straggler - a `tee`, a worker flushing,
-# a server handling SIGTERM, on a loaded machine - and the same 10s `docker
-# stop` allows. The cost, on purpose: a leftover that would have finished after
-# this but before the timeout used to get a verdict, and now gets INVALID.
+# Seconds of silence to allow, once the suite itself has exited, before giving
+# up on a process that still holds its output pipe. Long enough for an honest
+# straggler - a `tee`, a worker flushing, a server handling SIGTERM, on a loaded
+# machine - and the same 10s `docker stop` allows. The cost, on purpose: a
+# straggler that goes quiet for longer and then finishes used to get a verdict,
+# and now gets INVALID. `--leftover-grace` is the way back.
 LEFTOVER_GRACE = 10
 
 # Interpreter/test-runner cache churn that changes on effectively every run
@@ -149,20 +150,34 @@ def _toolchain() -> dict:
     return info
 
 
-def _leftover(tree: str, p) -> Result:
+def _leftover(tree: str, p, timeout: int, grace: float) -> Result:
+    if p.timed_out:
+        # It printed (or the grace outlasted the timeout) all the way. The
+        # full wait is spent, so at least say what it was spent on.
+        why = (
+            f"suite timed out on the {tree} tree after {timeout}s: the suite itself exited, "
+            "but left a process holding its output"
+        )
+    else:
+        why = (
+            f"suite exited {p.code} on the {tree} tree but left a process holding its output "
+            f"(silent for {grace}s) - its output may be incomplete"
+        )
     # Redirecting the process's output would also silence this, but it would
     # still be alive during the clean run. So the advice is to stop it.
     return Result.invalid(
         CHECK,
-        f"suite exited {p.code} on the {tree} tree but left a process holding its output "
-        f"(waited {LEFTOVER_GRACE}s) - its output may be incomplete",
+        why,
         "make the suite stop every background process it starts (kill it and wait for it in "
-        "teardown). the leftover one is still running - stop it, then re-run",
+        "teardown). the leftover one may still be running - stop it, then re-run. if it finishes "
+        "by itself and is only slow, raise --leftover-grace",
         data={"leftover_process": True, "stderr_tail": p.text()[-1500:]},
     )
 
 
-def check(repo: str, suite_argv: list[str], timeout: int = 900, as_dict=None) -> Result:
+def check(
+    repo: str, suite_argv: list[str], timeout: int = 900, as_dict=None, leftover_grace: float = LEFTOVER_GRACE
+) -> Result:
     r = Result(check=CHECK)
 
     if not suite_argv:
@@ -215,11 +230,11 @@ def check(repo: str, suite_argv: list[str], timeout: int = 900, as_dict=None) ->
     # check. XX
     ignored_before = _ignored_snapshot(repo)
 
-    p1 = run(suite_argv, cwd=repo, timeout=timeout, leftover_grace=LEFTOVER_GRACE)
+    p1 = run(suite_argv, cwd=repo, timeout=timeout, leftover_grace=leftover_grace)
+    if p1.leftover:
+        return _leftover("dirty", p1, timeout, leftover_grace)
     if p1.timed_out:
         return Result.invalid(CHECK, f"suite timed out on the dirty tree after {timeout}s")
-    if p1.leftover:
-        return _leftover("dirty", p1)
     f_dirty = parse_failures(p1.text())
     if p1.code != 0 and not f_dirty:
         # Non-zero with nothing parseable == harness error. Do NOT call this a
@@ -298,7 +313,7 @@ def check(repo: str, suite_argv: list[str], timeout: int = 900, as_dict=None) ->
     p2 = None
     run_exc = None
     try:
-        p2 = run(suite_argv, cwd=repo, timeout=timeout, leftover_grace=LEFTOVER_GRACE)
+        p2 = run(suite_argv, cwd=repo, timeout=timeout, leftover_grace=leftover_grace)
     except BaseException as e:  # noqa: BLE001 - re-raised below, never swallowed
         run_exc = e
 
@@ -332,10 +347,10 @@ def check(repo: str, suite_argv: list[str], timeout: int = 900, as_dict=None) ->
     if run_exc is not None:
         raise run_exc
 
+    if p2.leftover:
+        return _leftover("clean", p2, timeout, leftover_grace)
     if p2.timed_out:
         return Result.invalid(CHECK, f"suite timed out on the clean tree after {timeout}s")
-    if p2.leftover:
-        return _leftover("clean", p2)
     f_clean = parse_failures(p2.text())
     if p2.code != 0 and not f_clean:
         return Result.invalid(

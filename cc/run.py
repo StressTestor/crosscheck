@@ -21,6 +21,10 @@ DEFAULT_TIMEOUT = 120
 # ends on pipe EOF, which wakes the selector immediately.
 _EXIT_POLL = 0.1
 
+# The selector subprocess itself uses on POSIX, rather than DefaultSelector:
+# on macOS that would be kqueue, a second mechanism with nothing to gain here.
+_PipeSelector = getattr(selectors, "PollSelector", selectors.SelectSelector)
+
 
 @dataclass
 class Proc:
@@ -30,7 +34,8 @@ class Proc:
     err: str
     timed_out: bool = False
     # The child exited, but something it started still held its output pipe
-    # when `leftover_grace` ran out. `out`/`err` may be incomplete.
+    # when we stopped waiting. `out`/`err` may be incomplete. With `timed_out`
+    # as well, it was the timeout that ended the wait, and `code` is 124.
     leftover: bool = False
 
     @property
@@ -57,8 +62,10 @@ def _run_with_grace(argv: list[str], cwd: str | None, timeout: int, env: dict, g
 
     subprocess.run waits for pipe EOF, and EOF needs EVERY holder of the pipe
     to close it - including a server the suite forgot to stop. So: drain both
-    pipes as usual, and once the direct child is gone allow `grace` seconds
-    for EOF. The leftover process is not killed; it is not ours.
+    pipes as usual, and once the direct child is gone, give up after `grace`
+    seconds with no output and no EOF. Output restarts the clock: something
+    still printing may still be reporting results. The timeout bounds it all.
+    The leftover process is not killed; it is not ours.
 
     One thread, both pipes: nothing can deadlock on a full pipe and there is
     no reader thread left blocked on a pipe that never closes.
@@ -71,28 +78,37 @@ def _run_with_grace(argv: list[str], cwd: str | None, timeout: int, env: dict, g
     ) as p:
         try:
             chunks: dict = {p.stdout: [], p.stderr: []}
-            with selectors.DefaultSelector() as sel:
+            with _PipeSelector() as sel:
                 for stream in chunks:
                     sel.register(stream, selectors.EVENT_READ)
                 next_poll = 0.0
                 while sel.get_map():
                     now = time.monotonic()
                     if now >= deadline:
+                        if p.poll() is not None:
+                            return Proc(argv, 124, "", f"timed out after {timeout}s", timed_out=True, leftover=True)
                         raise subprocess.TimeoutExpired(argv, timeout)
                     if give_up is None and now >= next_poll:
                         next_poll = now + _EXIT_POLL
                         if p.poll() is not None:
                             give_up = now + grace
-                    if give_up is not None and now >= give_up:
-                        leftover = True
-                        break
                     wake = min(deadline, next_poll if give_up is None else give_up)
-                    for key, _ in sel.select(max(0.0, wake - now)):
+                    ready = sel.select(max(0.0, wake - now))
+                    for key, _ in ready:
                         data = os.read(key.fd, 32768)
                         if data:
                             chunks[key.fileobj].append(data)
                         else:
                             sel.unregister(key.fileobj)
+                    if give_up is not None:
+                        # Judged only after a look that found nothing to read,
+                        # so an EOF already waiting always beats the clock.
+                        now = time.monotonic()
+                        if ready:
+                            give_up = now + grace
+                        elif now >= give_up:
+                            leftover = True
+                            break
             # Pipes closed is not the same as exited; the timeout still rules.
             p.wait(timeout=max(0.0, deadline - time.monotonic()))
             # A cut-off read can end mid-character. That must surface as
@@ -124,9 +140,10 @@ def run(
     boundary that holds is the child never receiving the secrets in the first
     place. Nothing to steal beats trying to stop the stealing. (¬‿¬)
 
-    `leftover_grace` is opt-in: once argv itself has exited, wait at most this
-    many seconds for whatever it left behind to close the output pipe, then
-    return with `leftover=True`. Without it, that wait lasts the whole timeout.
+    `leftover_grace` is opt-in: once argv itself has exited, stop waiting for
+    whatever it left holding the output pipe after this many seconds of
+    silence, and return with `leftover=True`. Without it, that wait lasts the
+    whole timeout. A leftover that keeps printing still gets the whole timeout.
     Ignored on Windows, where a pipe cannot be select()ed.
     """
     if not isinstance(argv, (list, tuple)) or not argv:

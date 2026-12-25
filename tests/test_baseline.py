@@ -5,6 +5,7 @@ one where a bug costs the user their working tree.
 """
 
 import os
+import selectors
 import signal
 import subprocess
 import sys
@@ -14,6 +15,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from cc import run as run_module
 from cc.checks import baseline
 from cc.result import EXIT_CLEAN, EXIT_FINDING, EXIT_INVALID, EXIT_JUDGMENT
 from cc.run import run
@@ -289,10 +291,9 @@ class TestLeftoverProcess(unittest.TestCase):
             fh.write(text)
 
     def _check(self, script, grace=0.3, timeout=30):
-        with patch.object(baseline, "LEFTOVER_GRACE", grace):
-            t0 = time.monotonic()
-            r = baseline.check(self.d, ["sh", "-c", script], timeout=timeout)
-            return r, time.monotonic() - t0
+        t0 = time.monotonic()
+        r = baseline.check(self.d, ["sh", "-c", script], timeout=timeout, leftover_grace=grace)
+        return r, time.monotonic() - t0
 
     def _bg(self, seconds):
         return f"sleep {seconds} & echo $! >> '{self.pids}'"
@@ -357,8 +358,68 @@ class TestLeftoverProcess(unittest.TestCase):
     def test_timeout_wins_when_it_comes_before_the_grace(self):
         r, took = self._check(f"{self._bg(60)}; echo '1 passed'", grace=60, timeout=1)
         self.assertEqual(r.code, EXIT_INVALID)
-        self.assertIn("timed out on the dirty tree", r.findings[0].what)
+        self.assertIn("timed out on the dirty tree after 1s: the suite itself exited", r.findings[0].what)
         self.assertLess(took, 15)
+
+    def test_straggler_that_keeps_printing_past_the_grace_gets_a_verdict(self):
+        # 2s of work after the suite exits, never quiet for the 1s grace. The
+        # failure is the last line, so giving up early would lose it.
+        r, _ = self._check(
+            "if [ -f dirty.txt ]; then "
+            "(for i in 1 2 3 4 5 6 7 8; do sleep 0.25; echo $i; done; echo 'FAILED a::b') & exit 1; fi; "
+            "echo '1 passed'",
+            grace=1,
+        )
+        self.assertEqual(r.code, EXIT_FINDING, [f.what for f in r.findings])
+        self.assertEqual(r.data["introduced"], ["a::b"])
+        self._assert_work_restored()
+
+    def test_leftover_that_logs_forever_is_named_when_the_timeout_ends_it(self):
+        chatty = f"(while :; do echo tick; sleep 0.1; done) & echo $! >> '{self.pids}'; echo '1 passed'"
+        for name, script in (("dirty", chatty), ("clean", f"[ -f dirty.txt ] && exit 0; {chatty}")):
+            with self.subTest(name):
+                r, took = self._check(script, grace=1, timeout=2)
+                self.assertEqual(r.code, EXIT_INVALID)
+                self.assertIn(f"timed out on the {name} tree after 2s: the suite itself exited", r.findings[0].what)
+                self.assertTrue(r.data["leftover_process"])
+                self.assertLess(took, 15)
+                self._assert_work_restored()
+
+    def test_cli_option_reaches_the_check(self):
+        cli = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "crosscheck.py")
+        env = dict(os.environ, CROSSCHECK_USAGE_LOG=os.path.join(tempfile.mkdtemp(), "usage"))
+        script = "if [ -f dirty.txt ]; then (sleep 2; echo 'FAILED a::b') & exit 1; fi; echo '1 passed'"
+        for grace, code in (("0", EXIT_INVALID), ("30", EXIT_FINDING)):
+            with self.subTest(grace=grace):
+                p = subprocess.run(
+                    [sys.executable, cli, "baseline", "--leftover-grace", grace, self.d, "--", "sh", "-c", script],
+                    capture_output=True, text=True, env=env,
+                )
+                self.assertEqual(p.returncode, code, p.stdout + p.stderr)
+                self._assert_work_restored()
+
+    def test_an_error_while_draining_the_clean_run_restores_the_stash(self):
+        real, script = os.read, "[ -f dirty.txt ] && exit 0; echo boom; exec sleep 60"
+
+        def read(fd, n):
+            data = real(fd, n)
+            if data == b"boom\n":
+                raise MemoryError("simulated")
+            return data
+
+        with patch.object(run_module.os, "read", read), self.assertRaises(MemoryError):
+            self._check(script)
+        self._assert_work_restored()
+
+    def test_ctrl_c_during_the_grace_of_the_clean_run_restores_the_stash(self):
+        # The suite is already gone here; only the leftover is being waited on.
+        script = (
+            f"[ -f dirty.txt ] && exit 0; "
+            f"(sleep 0.5; kill -INT {os.getpid()}; exec sleep 60) & echo $! >> '{self.pids}'"
+        )
+        with self.assertRaises(KeyboardInterrupt):
+            self._check(script, grace=20)
+        self._assert_work_restored()
 
     def test_ctrl_c_during_the_clean_run_restores_the_stash(self):
         # A real SIGINT to this process while it is draining the clean run.
@@ -433,13 +494,31 @@ class TestRunLeftoverGrace(unittest.TestCase):
             self.assertTrue(p.out.startswith("hi"))
         self.assertEqual((len(os.listdir(fd_dir)), threading.active_count()), before)
 
-    def test_a_leftover_that_never_stops_printing_is_still_bounded(self):
+    def test_zero_grace_never_misreads_an_ordinary_run(self):
+        # The output is still in the pipe when the child is seen to be gone.
+        for _ in range(20):
+            p = run(["sh", "-c", "sleep 0.1; echo hi"], leftover_grace=0)
+            self.assertEqual((p.ok, p.out), (True, "hi\n"))
+
+    def test_every_selector_behaves_the_same(self):
+        # macOS picks from poll, select and kqueue; Linux from poll, select
+        # and epoll. No path may depend on which one it got.
         pids = os.path.join(tempfile.mkdtemp(), "pids")
         self.addCleanup(_kill_recorded, pids)
-        t0 = time.monotonic()
-        p = run(["sh", "-c", f"yes & echo $! >> '{pids}'"], timeout=30, leftover_grace=0.2)
-        self.assertTrue(p.leftover)
-        self.assertLess(time.monotonic() - t0, 15)
+        bg = f"& echo $! >> '{pids}'"
+        big = "yes 0123456 | head -c 4000000; yes 0123456 | head -c 4000000 >&2; exit 3"
+        for cls in {selectors.SelectSelector, selectors.DefaultSelector, run_module._PipeSelector}:
+            with self.subTest(cls.__name__), patch.object(run_module, "_PipeSelector", cls):
+                p = run(["sh", "-c", big], leftover_grace=5)
+                self.assertEqual((p.code, len(p.out), len(p.err), p.leftover), (3, 4000000, 4000000, False))
+                p = run(["sh", "-c", "(sleep 0.5; echo late) & exit 1"], leftover_grace=20)
+                self.assertEqual((p.code, p.out, p.leftover), (1, "late\n", False))
+                p = run(["sh", "-c", f"echo x; sleep 60 {bg}"], leftover_grace=0.2)
+                self.assertEqual((p.code, p.out, p.leftover, p.timed_out), (0, "x\n", True, False))
+                p = run(["sh", "-c", f"(while :; do echo t; sleep 0.1; done) {bg}"], timeout=1, leftover_grace=0.8)
+                self.assertEqual((p.code, p.out, p.leftover, p.timed_out), (124, "", True, True))
+                p = run(["sleep", "60"], timeout=1, leftover_grace=0.2)
+                self.assertEqual((p.code, p.leftover, p.timed_out), (124, False, True))
 
     def test_stdin_is_refused(self):
         with self.assertRaises(ValueError):
