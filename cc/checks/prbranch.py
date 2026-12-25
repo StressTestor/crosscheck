@@ -59,19 +59,12 @@ def check(
     if base:
         base_branch = base
     else:
-        declared = G.published_default(repo, rem)
-        counts: dict = {}
-        settled = None if declared else G.settled_base(repo, rem, branch, counts)
-        if settled:
-            base_branch, cands = settled
+        base_branch, cands, declared, unverified = G.resolve_base(repo, rem, branch)
+        if unverified:
             r.note(
                 f"base: {base_branch} (nearest by divergence) - declared default of {rem} not verified: "
-                f"{rem}/HEAD is not set locally, and the remote was not asked because its answer "
-                "could not change this base"
+                f"{rem}/HEAD is not set locally and {unverified}; no answer could change this base"
             )
-        else:
-            declared = declared or G.default_branch(repo, rem)
-            base_branch, cands = G.plausible_base(repo, rem, branch, declared, counts)
         if not base_branch:
             return Result.invalid(
                 CHECK,

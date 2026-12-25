@@ -9,11 +9,25 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
+import tempfile
+import time
 
 from .run import run, Proc
 
 # Order matters: whatever the remote itself says wins over any local guess.
 _FALLBACK_BRANCHES = ("main", "master", "dev", "develop", "trunk")
+
+# How long the remote gets to name its default branch, and how much of that
+# passes before we start checking whether its answer matters at all. A healthy
+# host answers well within the second, so it is asked and heard as ever.
+_ASK_TIMEOUT = 45
+_PATIENCE = 2
+
+
+def _tail(ref: str) -> str:
+    """Last segment of a ref name. _lookup_names() relies on exactly this."""
+    return ref.rsplit("/", 1)[-1]
 
 
 def is_repo(path: str) -> bool:
@@ -45,7 +59,7 @@ def published_default(path: str, remote: str) -> str | None:
     """The default branch recorded in the local <remote>/HEAD symref, if any."""
     p = git(path, "symbolic-ref", "--quiet", f"refs/remotes/{remote}/HEAD")
     if p.ok and p.out.strip():
-        return p.out.strip().rsplit("/", 1)[-1]
+        return _tail(p.out.strip())
     return None
 
 
@@ -61,13 +75,24 @@ def default_branch(path: str, remote: str) -> str | None:
         return published
 
     # 2. Ask the remote directly (needs network; may be denied offline).
-    p = git(path, "ls-remote", "--symref", remote, "HEAD", timeout=45)
-    if p.ok:
-        for ln in p.out.splitlines():
-            if ln.startswith("ref:") and "HEAD" in ln:
-                return ln.split()[1].rsplit("/", 1)[-1]
+    p = git(path, "ls-remote", "--symref", remote, "HEAD", timeout=_ASK_TIMEOUT)
+    answer = _parse_symref(p.out) if p.ok else None
+    if answer:
+        return answer
 
     # 3. Only now fall back, and only to a ref that actually exists locally.
+    return _first_fallback(path, remote)
+
+
+def _parse_symref(out: str) -> str | None:
+    """The branch named by `ls-remote --symref <remote> HEAD`."""
+    for ln in out.splitlines():
+        if ln.startswith("ref:") and "HEAD" in ln:
+            return _tail(ln.split()[1])
+    return None
+
+
+def _first_fallback(path: str, remote: str) -> str | None:
     for cand in _FALLBACK_BRANCHES:
         if git(path, "rev-parse", "--verify", "--quiet", f"refs/remotes/{remote}/{cand}").ok:
             return cand
@@ -130,44 +155,121 @@ def plausible_base(
     return best["branch"], cands
 
 
-def settled_base(
-    path: str, remote: str, branch: str, counts: dict | None = None
-) -> tuple[str, list[dict]] | None:
-    """The base, when no answer from the remote could change it. Else None.
+def _lookup_names(path: str, remote: str) -> set[str] | None:
+    """Every slash-free <name> that `<remote>/<name>` could resolve locally.
 
-    Asking a remote that accepts the connection and never replies costs the
-    full ls-remote timeout. The answer reaches plausible_base in two ways only:
-    it adds a candidate, or it breaks a tie. So it is irrelevant when
-      1. every name that resolves as <remote>/<name> is already a fallback
-         candidate - a default we never fetched does not resolve, so it cannot
-         be picked, asked or not; and
-      2. one candidate is strictly nearest, leaving no tie to break.
-    None means "not proven" and the caller must ask. Same return shape as
-    plausible_base, with the declared default left unknown.
+    Slash-free because _tail() cuts the remote's answer to its last segment, so
+    a slashed name is never looked up. `<remote>/<name>` is a short name: a tag
+    or a local branch answers to it as readily as a remote-tracking ref.
+    """
+    # `*` does not cross a slash here, which also keeps 50k topic/... refs out.
+    pats = [f"refs/{ns}{remote}/*" for ns in ("", "tags/", "heads/", "remotes/")]
+    p = git(path, "for-each-ref", "--format=%(refname)", *pats, f"refs/remotes/{remote}/*/HEAD")
+    if not p.ok:
+        return None
+    names = set()
+    for ref in p.out.splitlines():
+        # git reads refs/remotes/<x>/HEAD as a spelling of <x>.
+        nested = ref.endswith("/HEAD") and ref != f"refs/remotes/{remote}/HEAD"
+        names.add(_tail(ref.removesuffix("/HEAD") if nested else ref))
+    return names
+
+
+def _score(ahead: int, behind: int) -> tuple[int, int]:
+    return ahead + behind, ahead
+
+
+def resolve_base(
+    path: str, remote: str, branch: str
+) -> tuple[str | None, list[dict], str | None, str | None]:
+    """(base, candidates, declared default, why the default is unverified).
+
+    With <remote>/HEAD unset the default has to come from the remote, and one
+    that accepts the connection and never replies costs the full timeout. But
+    the answer reaches plausible_base in two ways only: it adds a candidate, or
+    it breaks a tie. So it is irrelevant when one fallback is strictly nearest
+    and every other name the answer could resolve to is strictly further away.
+    A default we never fetched does not resolve, so it cannot be picked.
+
+    If the fallbacks are the only names, that is settled without asking. If
+    there are others, each costs a walk that can take longer than a healthy
+    remote does, so ask first and score them only while the answer is overdue.
 
     Not covered: git also resolves `<any>-g<sha>` (describe output) and loose
     files under .git/<remote>/. A remote default named like the former, on a
     commit nearer than every real branch, would be picked only by asking.
     """
-    # `<remote>/<name>` is a short name: a tag or a local branch can answer to
-    # it too, so refs/remotes/ alone would not prove 1.
-    spaces = [f"refs/{ns}{remote}/" for ns in ("", "tags/", "heads/", "remotes/")]
-    # One more than the fallbacks could fill means a stranger is among them, so
-    # there is no need to print 50k refs to find out.
-    limit = len(spaces) * len(_FALLBACK_BRANCHES) + 1
-    p = git(path, "for-each-ref", f"--count={limit}", "--format=%(refname)", *spaces)
-    if not p.ok:
-        return None
-    for ref in p.out.splitlines():
-        space = next((s for s in spaces if ref.startswith(s)), "")
-        if ref[len(space):] not in _FALLBACK_BRANCHES:
-            return None
+    declared = published_default(path, remote)
+    if declared:
+        return *plausible_base(path, remote, branch, declared), declared, None
 
+    counts: dict = {}
+    names = _lookup_names(path, remote)
     base, cands = plausible_base(path, remote, branch, None, counts)
-    scores = sorted((c["ahead"] + c["behind"], c["ahead"]) for c in cands)
-    if not base or scores[0] in scores[1:]:
-        return None
-    return base, cands
+    scores = sorted(_score(c["ahead"], c["behind"]) for c in cands)
+    if names is None or not scores or scores[0] in scores[1:]:
+        declared = default_branch(path, remote)
+        return *plausible_base(path, remote, branch, declared, counts), declared, None
+
+    others = sorted(names.difference(_FALLBACK_BRANCHES))
+    if not others:
+        return base, cands, None, "the remote was not asked"
+
+    def all_further(overdue) -> bool:
+        for name in others:
+            if overdue():
+                return False
+            counts[name] = _divergence(path, f"{remote}/{name}", branch)
+            if counts[name]:
+                behind, ahead = counts[name]
+                if _score(ahead, behind) <= scores[0]:
+                    return False
+        # Again: a count that ran out of time looks like "does not resolve".
+        return not overdue()
+
+    answer = _ask_unless(path, remote, all_further)
+    if answer is None:
+        return base, cands, None, f"the remote had not answered after {_PATIENCE}s"
+    declared = _parse_symref(answer) or _first_fallback(path, remote)
+    return *plausible_base(path, remote, branch, declared, counts), declared, None
+
+
+def _ask_unless(path: str, remote: str, settled) -> str | None:
+    """ls-remote output ("" if it failed), or None if `settled` made it moot.
+
+    `settled` runs only once the remote is slow, and is handed a callable that
+    says when to give up: the remote has answered, or its time is up.
+    """
+    deadline = time.monotonic() + _ASK_TIMEOUT
+    # A file, not a pipe: a transport helper that outlives git would hold a
+    # pipe open and make us wait for it.
+    with tempfile.TemporaryFile("w+") as out:
+        p = _start_ls_remote(path, remote, out)
+        try:
+            try:
+                p.wait(timeout=_PATIENCE)
+            except subprocess.TimeoutExpired:
+                if settled(lambda: p.poll() is not None or time.monotonic() > deadline):
+                    return None
+                p.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            return ""
+        finally:
+            if p.poll() is None:
+                # Same as run() on timeout. Its ssh/https helper is not ours to
+                # signal; a new process group would, but breaks tty prompts.
+                p.kill()
+                p.wait()
+        out.seek(0)
+        return out.read() if p.returncode == 0 else ""
+
+
+def _start_ls_remote(path: str, remote: str, out) -> subprocess.Popen:
+    # Not run(): that blocks, and the point is to work while this waits.
+    return subprocess.Popen(
+        ["git", "-C", path, "ls-remote", "--symref", remote, "HEAD"],
+        stdout=out, stderr=subprocess.DEVNULL,
+    )
 
 
 _REPO_DIR_ENV = "CROSSCHECK_REPOS"

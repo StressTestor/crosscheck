@@ -9,6 +9,7 @@ import os
 import socket
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -308,16 +309,24 @@ class TestRemoteIsAskedOnlyWhenItMatters(unittest.TestCase):
     def _check(self, repo, **kw):
         """(result, times the remote was asked), checked against always asking."""
         asked = []
-        real = G.run
+        real, start = G.run, G._start_ls_remote
 
         def spy(argv, **k):
             if "ls-remote" in argv:
                 asked.append(argv)
             return real(argv, **k)
 
-        with mock.patch.object(G, "run", spy):
+        def spy_start(*a):
+            asked.append(a)
+            return start(*a)
+
+        def always_ask(path, remote, branch):
+            declared = G.default_branch(path, remote)
+            return *G.plausible_base(path, remote, branch, declared), declared, None
+
+        with mock.patch.object(G, "run", spy), mock.patch.object(G, "_start_ls_remote", spy_start):
             r = prbranch.check(repo, **kw)
-        with mock.patch.object(G, "settled_base", lambda *a: None):
+        with mock.patch.object(G, "resolve_base", always_ask):
             always = prbranch.check(repo, **kw)
         self.assertEqual(r.code, always.code)
         self.assertEqual(r.data.get("base"), always.data.get("base"))
@@ -326,6 +335,16 @@ class TestRemoteIsAskedOnlyWhenItMatters(unittest.TestCase):
             [(f.what, f.where) for f in always.findings],
         )
         return r, len(asked)
+
+    def _hung(self, repo):
+        """Point origin at a listener that accepts and never replies."""
+        srv = socket.socket()
+        self.addCleanup(srv.close)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen()
+        srv.setblocking(False)
+        git(repo, "remote", "set-url", "origin", f"git://127.0.0.1:{srv.getsockname()[1]}/x")
+        return srv
 
     def assertUnverified(self, r):
         self.assertTrue(any("not verified" in n for n in r.notes), r.notes)
@@ -336,17 +355,12 @@ class TestRemoteIsAskedOnlyWhenItMatters(unittest.TestCase):
 
     def test_hung_remote_is_never_contacted_when_the_base_is_settled(self):
         repo = self._clone()
-        with socket.socket() as srv:
-            srv.bind(("127.0.0.1", 0))
-            srv.listen()
-            srv.setblocking(False)
-            git(repo, "remote", "set-url", "origin", f"git://127.0.0.1:{srv.getsockname()[1]}/x")
-            real = G.run
-            # Not 45s: if this regresses, fail on the accept() below instead.
-            with mock.patch.object(G, "run", lambda a, timeout=60: real(a, timeout=min(timeout, 5))):
-                r = prbranch.check(repo)
-            with self.assertRaises(BlockingIOError, msg="the remote was contacted"):
-                srv.accept()
+        srv = self._hung(repo)
+        # Not 45s: if this regresses, fail on the accept() below instead.
+        with mock.patch.object(G, "_ASK_TIMEOUT", 5):
+            r = prbranch.check(repo)
+        with self.assertRaises(BlockingIOError, msg="the remote was contacted"):
+            srv.accept()
         self.assertEqual(r.code, EXIT_CLEAN, [f.what for f in r.findings])
         self.assertEqual(r.data["base"], "origin/main")
         self.assertUnverified(r)
@@ -370,6 +384,14 @@ class TestRemoteIsAskedOnlyWhenItMatters(unittest.TestCase):
     def test_remote_name_with_a_slash(self):
         r, asked = self._check(self._clone(remote="team/fork"))
         self.assertEqual((r.data["base"], asked), ("team/fork/main", 0))
+
+    def test_slashed_branches_are_never_looked_up_so_do_not_ask(self):
+        # Even one that is nearer than main: today's code cuts any answer to
+        # its last segment. If that is ever fixed, this must start asking.
+        self._up_branch("release/1.x", 2)
+        git(self.up, "symbolic-ref", "HEAD", "refs/heads/release/1.x")
+        r, asked = self._check(self._clone(start="release/1.x"))
+        self.assertEqual((r.data["base"], asked), ("origin/main", 0))
 
     def test_foreign_commit_is_still_found_without_asking(self):
         repo = self._clone()
@@ -403,16 +425,22 @@ class TestRemoteIsAskedOnlyWhenItMatters(unittest.TestCase):
             prbranch.check(repo)
         self.assertEqual(counted.call_count, len(G._FALLBACK_BRANCHES))
 
-    def test_slashed_branch_still_asks_even_when_its_tail_is_a_candidate(self):
-        self._up_branch("release/dev", 2)
-        _, asked = self._check(self._clone())
-        self.assertEqual(asked, 1)
+    def test_slashed_default_that_truncates_onto_a_local_branch_still_asks(self):
+        # The answer `release/next` is cut to `next`, a different local branch.
+        self._up_branch("release/next", 5)
+        self._up_branch("next", 2)
+        git(self.up, "symbolic-ref", "HEAD", "refs/heads/release/next")
+        r, asked = self._check(self._clone(start="next"))
+        self.assertEqual((r.data["base"], asked), ("origin/next", 1))
 
     def test_other_remote_nested_under_this_name_still_asks(self):
-        repo = self._clone(remote="team")
-        git(repo, "update-ref", "refs/remotes/team/fork/main", "HEAD")
-        _, asked = self._check(repo)
-        self.assertEqual(asked, 1)
+        # refs/remotes/team/fork/HEAD answers to `team/fork`.
+        self._up_branch("fork")
+        git(self.up, "symbolic-ref", "HEAD", "refs/heads/fork")
+        repo = self._clone("main", remote="team")
+        git(repo, "update-ref", "refs/remotes/team/fork/HEAD", "HEAD")
+        r, asked = self._check(repo)
+        self.assertEqual((r.data["base"], asked), ("team/fork", 1))
 
     def test_short_name_outside_refs_remotes_still_asks(self):
         # `origin/next` is a short name. A tag or local branch answers to it as
@@ -426,20 +454,66 @@ class TestRemoteIsAskedOnlyWhenItMatters(unittest.TestCase):
                 r, asked = self._check(repo)
                 self.assertEqual((r.data["base"], asked), ("origin/next", 1))
 
-    def test_stranger_behind_the_listing_limit_still_asks(self):
-        # The listing is capped. Fill it with every legitimate name so that the
-        # one stranger sorts last. main stays strictly nearest, so a tie is not
-        # what makes this ask.
-        self._up_commit("second")
-        repo = self._clone("main")
-        for ns in ("refs/", "refs/tags/", "refs/heads/", "refs/remotes/"):
-            for name in G._FALLBACK_BRANCHES:
-                git(repo, "update-ref", f"{ns}origin/{name}", "HEAD~1" if name == "main" else "HEAD~2")
-        self.assertIsNotNone(G.settled_base(repo, "origin", "fix/thing"))
-        git(repo, "update-ref", "refs/tags/origin/zz", "HEAD")
-        self.assertIsNone(G.settled_base(repo, "origin", "fix/thing"))
-        _, asked = self._check(repo)
-        self.assertEqual(asked, 1)
+    # -- other names exist: ask, and score them only while it is overdue ---
+
+    def test_prompt_answer_is_used_and_nothing_else_is_scored(self):
+        self._up_branch("next", 3)
+        git(self.up, "symbolic-ref", "HEAD", "refs/heads/next")
+        with mock.patch.object(G, "_divergence", wraps=G._divergence) as counted:
+            r, asked = self._check(self._clone())
+        self.assertEqual((r.data["base"], asked), ("origin/main", 1))
+        self.assertTrue(any("declared default next is" in n for n in r.notes), r.notes)
+        self.assertFalse(any("not verified" in n for n in r.notes), r.notes)
+        # `next` once per check, as the declared default. Not a second time.
+        self.assertEqual([c.args[1] for c in counted.call_args_list].count("origin/next"), 2)
+
+    def _overdue(self, repo, timeout=45):
+        """check() against a hung remote. Returns (result, the ls-remote used)."""
+        srv, started, start = self._hung(repo), [], G._start_ls_remote
+        with mock.patch.object(G, "_PATIENCE", 0.3), mock.patch.object(G, "_ASK_TIMEOUT", timeout), \
+                mock.patch.object(G, "_start_ls_remote", lambda *a: started.append(start(*a)) or started[-1]):
+            r = prbranch.check(repo)
+        srv.accept()[0].close()  # it really was asked
+        self.assertEqual(len(started), 1)
+        self.assertIsNotNone(started[0].returncode, "left ls-remote running")
+        return r
+
+    def test_hung_remote_is_abandoned_once_every_other_name_is_further(self):
+        self._up_branch("next", 3)
+        self._up_branch("v2")
+        r = self._overdue(self._clone())
+        self.assertEqual((r.code, r.data["base"]), (EXIT_CLEAN, "origin/main"))
+        self.assertUnverified(r)
+        self.assertTrue(any("had not answered" in n for n in r.notes), r.notes)
+
+    def test_hung_remote_gets_its_full_time_when_another_name_is_nearer_or_tied(self):
+        # Tied counts: as the declared default it would win the tie.
+        self._up_branch("nearer")
+        git(self.up, "branch", "tied", "main")
+        for spec, start in (("nearer", "nearer"), ("tied", "main")):
+            with self.subTest(spec):
+                repo = self._clone("main", spec, start=start)
+                t = time.monotonic()
+                r = self._overdue(repo, timeout=1.5)
+                self.assertGreaterEqual(time.monotonic() - t, 1.5)
+                self.assertEqual(r.data["base"], "origin/main")
+                self.assertFalse(any("not verified" in n for n in r.notes), r.notes)
+
+    def test_late_answer_still_wins_over_an_unfinished_proof(self):
+        self._up_branch("next", 2)
+        git(self.up, "symbolic-ref", "HEAD", "refs/heads/next")
+        repo = self._clone(start="next")
+
+        def late(path, remote, out):
+            return subprocess.Popen(
+                ["sh", "-c", 'sleep 1; exec git -C "$0" ls-remote --symref "$1" HEAD', path, remote],
+                stdout=out, stderr=subprocess.DEVNULL)
+
+        with mock.patch.object(G, "_PATIENCE", 0.1), mock.patch.object(G, "_start_ls_remote", late):
+            r = prbranch.check(repo)
+        self.assertEqual(r.data["base"], "origin/next")
+
+    # -- nothing settled: ask exactly as before ----------------------------
 
     def test_no_candidates_still_asks(self):
         repo = self._clone()
