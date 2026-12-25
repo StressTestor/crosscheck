@@ -186,12 +186,18 @@ def commits_ahead(path: str, branch: str, base_ref: str) -> list[dict] | None:
     return out
 
 
-_COAUTHOR_RE = re.compile(r"^\s*co-authored-by:.*?<([^>]+)>", re.I | re.M)
+# Commit bodies are foreign text, so this has to stay linear: `[^\S\n]*` keeps the
+# indentation on its own line, where `\s*` rescanned every run of blank lines.
+_COAUTHOR_RE = re.compile(r"^[^\S\n]*co-authored-by:.*?<([^>]+)>", re.I | re.M)
 
 
 def _coauthors(body: str) -> list[str]:
     """Emails from Co-authored-by trailers - GitHub's own pairing convention."""
-    return [m.strip().lower() for m in _COAUTHOR_RE.findall(body or "")]
+    body = body or ""
+    # Every match ends in ">". Stopping at the last one keeps a pile of unclosed
+    # "<" from each scanning to the end of the body.
+    end = body.rfind(">") + 1
+    return [m.strip().lower() for m in _COAUTHOR_RE.findall(body, 0, end)]
 
 
 def commit_files(path: str, sha: str) -> list[str]:
