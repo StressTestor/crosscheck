@@ -12,9 +12,11 @@ author filter. Anything on your branch that you did not write, or that does not
 touch your fix surface, is a replayed stray.
 
 Judgment calls:
-1. The base is resolved from the remote, never assumed. If it cannot be
+1. The base is resolved from the remote's refs, never assumed. If it cannot be
    resolved we return INVALID - guessing `main` on a `master` repo produces a
-   600-commit false positive and trains you to ignore the tool.
+   600-commit false positive and trains you to ignore the tool. The remote
+   itself is asked for its default only when the answer could change the base;
+   when it is not asked, a note says so.
 2. `upstream` is preferred over `origin`. On a fork, origin is yours; the thing
    you are diffing against is theirs.
 3. Author identity comes from git config plus $CROSSCHECK_IDENTITIES. An
@@ -57,8 +59,19 @@ def check(
     if base:
         base_branch = base
     else:
-        declared = G.default_branch(repo, rem)
-        base_branch, cands = G.plausible_base(repo, rem, branch, declared)
+        declared = G.published_default(repo, rem)
+        counts: dict = {}
+        settled = None if declared else G.settled_base(repo, rem, branch, counts)
+        if settled:
+            base_branch, cands = settled
+            r.note(
+                f"base: {base_branch} (nearest by divergence) - declared default of {rem} not verified: "
+                f"{rem}/HEAD is not set locally, and the remote was not asked because its answer "
+                "could not change this base"
+            )
+        else:
+            declared = declared or G.default_branch(repo, rem)
+            base_branch, cands = G.plausible_base(repo, rem, branch, declared, counts)
         if not base_branch:
             return Result.invalid(
                 CHECK,

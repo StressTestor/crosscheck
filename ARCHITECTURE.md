@@ -55,7 +55,7 @@ crosscheck/
                           #   given KIND of work belongs on
   specs/                  # hand-written enforce specs + fixtures (see its README)
                           #   .redruns.json = proof each control has been seen to FAIL
-  tests/                  # unittest; 205 tests, incl. suite-wide detector + provenance invariants
+  tests/                  # unittest; 220 tests, incl. suite-wide detector + provenance invariants
   install.sh              # ~/.local/bin/cc launcher + optional pre-push hook
 ```
 
@@ -125,10 +125,10 @@ blockers), and reading code catches that class only sometimes.
 **read-only unless the subcommand says otherwise.** Only two paths in the whole
 suite touch anything at all: `baseline` stashes and restores the tree it is
 measuring, and `gitutil.default_branch` may query the remote read-only when the
-local `<remote>/HEAD` symref is unset. There is no push, fetch, commit or
-checkout anywhere in the codebase — including in the pre-push hook, which only
-runs a check. Pointing crosscheck at a repo you have write access to cannot
-modify its remote, and `pr-branch` deliberately does not auto-fetch: a check
+local `<remote>/HEAD` symref is unset and the answer could change the base.
+There is no push, fetch, commit or checkout anywhere in the codebase —
+including in the pre-push hook, which only runs a check. Pointing crosscheck at
+a repo you have write access to cannot modify its remote, and `pr-branch` deliberately does not auto-fetch: a check
 that mutates your repo to make itself pass is its own bug.
 
 **the suite obeys its own rules.** `run.py` is argv-only with no `shell=True`,
@@ -182,7 +182,7 @@ for exactly those.
 |---------|-------|-----|
 | `cc` exits 3 saying "suite not found" | `/Volumes/T7` unmounted | mount the drive. the launcher is a stub on the main disk so this is one sentence instead of a stack trace |
 | `pr-branch` reports hundreds of stray commits | the base is wrong | it now scores every candidate base by total divergence (ahead + behind) and says out loud when it picks one other than the declared default. override with `--base` |
-| `pr-branch` picked a base you did not expect | the repo runs two long-lived branches and the declared default is not this branch's base | normal, not a misconfiguration: odysseus declares `dev` (the maintainer/integration branch) while contribution branches are cut from `main`. the heuristic resolves both modes; inspect `data.base_candidates` for the ahead/behind of every candidate |
+| `pr-branch` picked a base you did not expect | the repo runs two long-lived branches and the declared default is not this branch's base | normal, not a misconfiguration: odysseus declares `dev` (the maintainer/integration branch) while contribution branches are cut from `main`. the heuristic resolves both modes; inspect `data.base_candidates` for the ahead/behind of every candidate (`declared: null` means the default was not verified) |
 | `ci` finds nothing on a bad repo | no SAST installed | `pipx install zizmor==1.25.2 && brew install actionlint`, or pass `--require-sast` to make the gap loud |
 | `baseline` says INVALID on a clean tree | nothing to compare | that is correct; use `verify-change` for a committed change |
 | `baseline` says INVALID because the run created gitignored files | the suite writes build/output artifacts the stash cannot revert, so the clean run would reuse dirty-generated state | point the suite's output somewhere disposable, or delete the artifacts and re-run. known interpreter caches (`__pycache__` etc.) are already excluded |
@@ -210,7 +210,7 @@ would mean two answers that drift:
 | running a repo's own PR-description bot | the repo's CI, which already runs it |
 | running recon | `scopecreep` |
 | repo liveness / anti-AI-policy scan | `oss-scout-nonsec` |
-| touching a **bounty/scan target** | no subcommand ever sends a packet to a target host. two documented exceptions, both to infrastructure you already trust: `pr-branch` may run `git ls-remote` against your configured remote (pass `--base` to avoid it), and `cc ci`'s dependency audit queries the npm/PyPI advisory APIs (pass `--no-audit` to avoid it) |
+| touching a **bounty/scan target** | no subcommand ever sends a packet to a target host. two documented exceptions, both to infrastructure you already trust: `pr-branch` may run `git ls-remote` against your configured remote when local refs cannot settle the base (pass `--base` to avoid it), and `cc ci`'s dependency audit queries the npm/PyPI advisory APIs (pass `--no-audit` to avoid it) |
 
 also deliberately cut after the design critique, with reasons in the git
 history: a codex prior-scan index (its artifacts live in a purged `$TMPDIR`),
@@ -220,7 +220,7 @@ regression runner (ghost blocks its own tester from inside an agent).
 
 ## last updated
 
-2026-08-13 — 7 checks, 205 tests, skill + adjudicate workflow, own CI.
+2026-08-13 — 7 checks, 220 tests, skill + adjudicate workflow, own CI.
 All open external-review items closed across three PRs: shape-validated
 dependency audits, JUDGMENT for unverified VRP floor rows, a positive
 `allowed_when` predicate for `enforce` allowed-cases (plus a red-run
