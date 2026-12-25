@@ -41,6 +41,14 @@ def pick_remote(path: str, preferred: str | None = None) -> str | None:
     return rs[0] if rs else None
 
 
+def published_default(path: str, remote: str) -> str | None:
+    """The default branch recorded in the local <remote>/HEAD symref, if any."""
+    p = git(path, "symbolic-ref", "--quiet", f"refs/remotes/{remote}/HEAD")
+    if p.ok and p.out.strip():
+        return p.out.strip().rsplit("/", 1)[-1]
+    return None
+
+
 def default_branch(path: str, remote: str) -> str | None:
     """Resolve the remote's real default branch. Returns None when unknowable.
 
@@ -48,9 +56,9 @@ def default_branch(path: str, remote: str) -> str | None:
     than substituting 'main' - a wrong base is worse than no answer.
     """
     # 1. The symbolic ref the remote itself published.
-    p = git(path, "symbolic-ref", "--quiet", f"refs/remotes/{remote}/HEAD")
-    if p.ok and p.out.strip():
-        return p.out.strip().rsplit("/", 1)[-1]
+    published = published_default(path, remote)
+    if published:
+        return published
 
     # 2. Ask the remote directly (needs network; may be denied offline).
     p = git(path, "ls-remote", "--symref", remote, "HEAD", timeout=45)
@@ -66,7 +74,20 @@ def default_branch(path: str, remote: str) -> str | None:
     return None
 
 
-def plausible_base(path: str, remote: str, branch: str, declared: str | None) -> tuple[str | None, list[dict]]:
+def _divergence(path: str, ref: str, branch: str) -> tuple[int, int] | None:
+    """(behind, ahead) of `branch` against `ref`. None when git cannot say."""
+    if not git(path, "rev-parse", "--verify", "--quiet", ref).ok:
+        return None
+    p = git(path, "rev-list", "--left-right", "--count", f"{ref}...{branch}")
+    if not p.ok or len(p.out.split()) != 2:
+        return None
+    behind, ahead = (int(x) for x in p.out.split())
+    return behind, ahead
+
+
+def plausible_base(
+    path: str, remote: str, branch: str, declared: str | None, counts: dict | None = None
+) -> tuple[str | None, list[dict]]:
     """Pick the base this branch is ACTUALLY cut from, not the declared default.
 
     A repo can publish `dev` as its default while contribution branches are cut
@@ -79,20 +100,25 @@ def plausible_base(path: str, remote: str, branch: str, declared: str | None) ->
 
     So: score every plausible base by how far ahead the branch is, and take the
     nearest. Ties keep the declared default. Returns (base, all_candidates).
+
+    With `declared=None` every candidate carries `declared: None`: we do not
+    know, which is not the same as knowing it is not the default.
+
+    `counts` remembers each candidate's divergence between calls. Counting a
+    base 150k commits back takes about a second, so do not do it twice.
     """
+    counts = {} if counts is None else counts
     seen, cands = [], []
     for cand in ([declared] if declared else []) + list(_FALLBACK_BRANCHES):
         if not cand or cand in seen:
             continue
         seen.append(cand)
-        ref = f"{remote}/{cand}"
-        if not git(path, "rev-parse", "--verify", "--quiet", ref).ok:
+        if cand not in counts:
+            counts[cand] = _divergence(path, f"{remote}/{cand}", branch)
+        if counts[cand] is None:
             continue
-        p = git(path, "rev-list", "--left-right", "--count", f"{ref}...{branch}")
-        if not p.ok or len(p.out.split()) != 2:
-            continue
-        behind, ahead = (int(x) for x in p.out.split())
-        cands.append({"branch": cand, "ahead": ahead, "behind": behind, "declared": cand == declared})
+        behind, ahead = counts[cand]
+        cands.append({"branch": cand, "ahead": ahead, "behind": behind, "declared": cand == declared if declared else None})
     if not cands:
         return None, []
     # Score on TOTAL divergence (ahead + behind), not `ahead` alone. Two
@@ -102,6 +128,46 @@ def plausible_base(path: str, remote: str, branch: str, declared: str | None) ->
     # default so we never wander off it without a reason. (｡◕‿↼)
     best = min(cands, key=lambda c: (c["ahead"] + c["behind"], c["ahead"], not c["declared"]))
     return best["branch"], cands
+
+
+def settled_base(
+    path: str, remote: str, branch: str, counts: dict | None = None
+) -> tuple[str, list[dict]] | None:
+    """The base, when no answer from the remote could change it. Else None.
+
+    Asking a remote that accepts the connection and never replies costs the
+    full ls-remote timeout. The answer reaches plausible_base in two ways only:
+    it adds a candidate, or it breaks a tie. So it is irrelevant when
+      1. every name that resolves as <remote>/<name> is already a fallback
+         candidate - a default we never fetched does not resolve, so it cannot
+         be picked, asked or not; and
+      2. one candidate is strictly nearest, leaving no tie to break.
+    None means "not proven" and the caller must ask. Same return shape as
+    plausible_base, with the declared default left unknown.
+
+    Not covered: git also resolves `<any>-g<sha>` (describe output) and loose
+    files under .git/<remote>/. A remote default named like the former, on a
+    commit nearer than every real branch, would be picked only by asking.
+    """
+    # `<remote>/<name>` is a short name: a tag or a local branch can answer to
+    # it too, so refs/remotes/ alone would not prove 1.
+    spaces = [f"refs/{ns}{remote}/" for ns in ("", "tags/", "heads/", "remotes/")]
+    # One more than the fallbacks could fill means a stranger is among them, so
+    # there is no need to print 50k refs to find out.
+    limit = len(spaces) * len(_FALLBACK_BRANCHES) + 1
+    p = git(path, "for-each-ref", f"--count={limit}", "--format=%(refname)", *spaces)
+    if not p.ok:
+        return None
+    for ref in p.out.splitlines():
+        space = next((s for s in spaces if ref.startswith(s)), "")
+        if ref[len(space):] not in _FALLBACK_BRANCHES:
+            return None
+
+    base, cands = plausible_base(path, remote, branch, None, counts)
+    scores = sorted((c["ahead"] + c["behind"], c["ahead"]) for c in cands)
+    if not base or scores[0] in scores[1:]:
+        return None
+    return base, cands
 
 
 _REPO_DIR_ENV = "CROSSCHECK_REPOS"
