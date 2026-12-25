@@ -55,7 +55,7 @@ crosscheck/
                           #   given KIND of work belongs on
   specs/                  # hand-written enforce specs + fixtures (see its README)
                           #   .redruns.json = proof each control has been seen to FAIL
-  tests/                  # unittest; 205 tests, incl. suite-wide detector + provenance invariants
+  tests/                  # unittest; 218 tests, incl. suite-wide detector + provenance invariants
   install.sh              # ~/.local/bin/cc launcher + optional pre-push hook
 ```
 
@@ -186,6 +186,7 @@ for exactly those.
 | `ci` finds nothing on a bad repo | no SAST installed | `pipx install zizmor==1.25.2 && brew install actionlint`, or pass `--require-sast` to make the gap loud |
 | `baseline` says INVALID on a clean tree | nothing to compare | that is correct; use `verify-change` for a committed change |
 | `baseline` says INVALID because the run created gitignored files | the suite writes build/output artifacts the stash cannot revert, so the clean run would reuse dirty-generated state | point the suite's output somewhere disposable, or delete the artifacts and re-run. known interpreter caches (`__pycache__` etc.) are already excluded |
+| `baseline` says INVALID because the suite left a process holding its output | something the suite started in the background outlived it. baseline waits 10s after the suite exits, then stops waiting instead of sitting out the whole `--timeout` (not on Windows) | make the suite's teardown kill it and wait for it. baseline does not kill it, so stop the leftover one by hand before re-running |
 | `baseline` refuses over a dirty submodule | `git stash` does not recurse into submodules | commit or stash inside the submodule first — the alternative is running your suite over work nothing can restore |
 | `ci` says a scanner "exited WITHOUT scanning" | malformed `.github/zizmor.yml` / `.github/actionlint.yaml`, or not a git repo | fix the config. it is deliberately not credited as a scan — the audited repo must not be able to disable its own audit |
 | `baseline` says changes are in the stash | `git stash pop` hit a conflict | resolve it by hand; the tool reports loudly rather than swallowing it |

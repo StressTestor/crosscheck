@@ -5,12 +5,18 @@ one where a bug costs the user their working tree.
 """
 
 import os
+import signal
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
+from unittest.mock import patch
 
 from cc.checks import baseline
 from cc.result import EXIT_CLEAN, EXIT_FINDING, EXIT_INVALID, EXIT_JUDGMENT
+from cc.run import run
 
 
 class TestParseFailures(unittest.TestCase):
@@ -244,6 +250,200 @@ class TestBaselineIntegration(unittest.TestCase):
 
     def test_no_suite_command_is_invalid(self):
         self.assertEqual(baseline.check(self.d, []).code, EXIT_INVALID)
+
+
+def _kill_recorded(path):
+    """Stop the background processes a fake suite recorded, by exact pid."""
+    try:
+        with open(path) as fh:
+            pids = [int(x) for x in fh.read().split()]
+    except FileNotFoundError:
+        return
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+@unittest.skipUnless(os.name == "posix", "leftover_grace is POSIX-only")
+class TestLeftoverProcess(unittest.TestCase):
+    """A suite that exits but leaves something holding its output pipe."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        # Outside the repo, or the pid file itself would be stashed.
+        self.pids = os.path.join(tempfile.mkdtemp(), "pids")
+        self.addCleanup(_kill_recorded, self.pids)
+        _git(self.d, "init", "-q")
+        _git(self.d, "config", "user.email", "t@t.t")
+        _git(self.d, "config", "user.name", "t")
+        self._write("tracked.txt", "original\n")
+        _git(self.d, "add", "-A")
+        _git(self.d, "commit", "-qm", "init")
+        self._write("tracked.txt", "MY WORK\n")
+        self._write("dirty.txt", "x\n")
+
+    def _write(self, name, text):
+        with open(os.path.join(self.d, name), "w") as fh:
+            fh.write(text)
+
+    def _check(self, script, grace=0.3, timeout=30):
+        with patch.object(baseline, "LEFTOVER_GRACE", grace):
+            t0 = time.monotonic()
+            r = baseline.check(self.d, ["sh", "-c", script], timeout=timeout)
+            return r, time.monotonic() - t0
+
+    def _bg(self, seconds):
+        return f"sleep {seconds} & echo $! >> '{self.pids}'"
+
+    def _pids(self):
+        with open(self.pids) as fh:
+            return [int(x) for x in fh.read().split()]
+
+    def _assert_work_restored(self):
+        with open(os.path.join(self.d, "tracked.txt")) as fh:
+            self.assertEqual(fh.read(), "MY WORK\n")
+        self.assertTrue(os.path.exists(os.path.join(self.d, "dirty.txt")))
+        st = subprocess.run(["git", "-C", self.d, "stash", "list"], capture_output=True, text=True)
+        self.assertEqual(st.stdout.strip(), "", "no stash may be left behind")
+
+    def test_leftover_on_the_dirty_run_is_invalid_and_fast(self):
+        # Exit 0 and "1 passed" on purpose: a green-looking run is the one
+        # that would be laundered into CLEAN.
+        r, took = self._check(f"{self._bg(60)}; echo '1 passed'")
+        self.assertEqual(r.code, EXIT_INVALID)
+        self.assertIn("dirty tree but left a process holding its output", r.findings[0].what)
+        self.assertIn("teardown", r.findings[0].fix)
+        self.assertNotIn("introduced", r.data)
+        self.assertLess(took, 15, "must not sit out the 30s timeout")
+        self.assertEqual(len(self._pids()), 1, "the clean run must not happen")
+        os.kill(self._pids()[0], 0)  # still alive: baseline does not own it
+        self._assert_work_restored()
+
+    def test_leftover_only_on_the_clean_run_restores_the_stash(self):
+        r, took = self._check(
+            f"if [ -f dirty.txt ]; then echo 'FAILED a::b'; exit 1; fi; {self._bg(60)}; echo '1 passed'"
+        )
+        self.assertEqual(r.code, EXIT_INVALID, [f.what for f in r.findings])
+        self.assertIn("clean tree but left a process holding its output", r.findings[0].what)
+        self.assertNotIn("introduced", r.data, "no attribution from an incomplete run")
+        self.assertLess(took, 15)
+        self._assert_work_restored()
+
+    def test_pipe_closed_within_grace_is_an_ordinary_run(self):
+        # The straggler prints the failure AFTER the suite exits, so this also
+        # proves the output written during the grace is kept.
+        r, _ = self._check(
+            "if [ -f dirty.txt ]; then (sleep 0.5; echo 'FAILED a::b') & exit 1; fi; echo '1 passed'",
+            grace=20,
+        )
+        self.assertEqual(r.code, EXIT_FINDING, [f.what for f in r.findings])
+        self.assertEqual(r.data["introduced"], ["a::b"])
+        self._assert_work_restored()
+
+    def test_plain_timeout_still_says_timed_out(self):
+        for name, script in (
+            ("dirty", "exec sleep 60"),
+            ("clean", "[ -f dirty.txt ] || exec sleep 60; echo '1 passed'"),
+        ):
+            with self.subTest(name):
+                r, took = self._check(script, timeout=1)
+                self.assertEqual(r.code, EXIT_INVALID)
+                self.assertIn(f"timed out on the {name} tree after 1s", r.findings[0].what)
+                self.assertLess(took, 15)
+                self._assert_work_restored()
+
+    def test_timeout_wins_when_it_comes_before_the_grace(self):
+        r, took = self._check(f"{self._bg(60)}; echo '1 passed'", grace=60, timeout=1)
+        self.assertEqual(r.code, EXIT_INVALID)
+        self.assertIn("timed out on the dirty tree", r.findings[0].what)
+        self.assertLess(took, 15)
+
+    def test_ctrl_c_during_the_clean_run_restores_the_stash(self):
+        # A real SIGINT to this process while it is draining the clean run.
+        script = (
+            f"[ -f dirty.txt ] && exit 0; echo $$ >> '{self.pids}'; "
+            f"sleep 0.3; kill -INT {os.getpid()}; exec sleep 60"
+        )
+        with self.assertRaises(KeyboardInterrupt):
+            self._check(script)
+        self._assert_work_restored()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(self._pids()[0], 0)  # the suite itself is ours, and is gone
+
+
+@unittest.skipUnless(os.name == "posix", "leftover_grace is POSIX-only")
+class TestRunLeftoverGrace(unittest.TestCase):
+    """run(leftover_grace=...) must differ from run() in exactly one case."""
+
+    def test_matches_a_plain_run(self):
+        cases = {
+            "both streams": "import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)",
+            "newlines and utf-8": "import sys; sys.stdout.buffer.write('a\\r\\nb\\rc\\n\\u2715 x'.encode())",
+            "silent": "pass",
+            "killed by a signal": "import os; os.kill(os.getpid(), 9)",
+            "closes its pipes, then exits": "import os, time; os.close(1); os.close(2); time.sleep(0.3); os._exit(4)",
+        }
+        for name, code in cases.items():
+            with self.subTest(name):
+                argv = [sys.executable, "-c", code]
+                self.assertEqual(run(argv, leftover_grace=5), run(argv))
+
+    def test_errors_match_a_plain_run(self):
+        noexec = os.path.join(tempfile.mkdtemp(), "noexec")
+        with open(noexec, "w") as fh:
+            fh.write("x")
+        for argv, code in ((["no-such-tool-xyz"], 127), ([noexec], 126), (["sleep", "60"], 124)):
+            with self.subTest(argv=argv):
+                got = run(argv, timeout=1, leftover_grace=5)
+                self.assertEqual(got.code, code)
+                self.assertEqual(got, run(argv, timeout=1))
+
+    def test_undecodable_output_raises_like_a_plain_run(self):
+        argv = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'\\xff\\xfe')"]
+        outcomes = []
+        for kw in ({}, {"leftover_grace": 5}):
+            try:
+                outcomes.append(run(argv, **kw))
+            except UnicodeDecodeError as e:
+                outcomes.append(str(e))
+        self.assertEqual(outcomes[0], outcomes[1])
+
+    def test_large_output_on_both_streams_does_not_deadlock(self):
+        code = (
+            "import sys\n"
+            "for _ in range(320):\n"
+            "    sys.stdout.write('o' * 65536); sys.stderr.write('e' * 65536)\n"
+        )
+        p = run([sys.executable, "-c", code], timeout=60, leftover_grace=5)
+        self.assertTrue(p.ok, p.code)
+        self.assertEqual((len(p.out), len(p.err)), (320 * 65536, 320 * 65536))
+
+    def test_leftover_is_never_ok_and_leaks_nothing(self):
+        fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+        pids = os.path.join(tempfile.mkdtemp(), "pids")
+        self.addCleanup(_kill_recorded, pids)
+        before = (len(os.listdir(fd_dir)), threading.active_count())
+        for _ in range(3):
+            # The trailing byte is half a character: a cut-off read must not
+            # turn into a UnicodeDecodeError.
+            p = run(["sh", "-c", f"sleep 60 & echo $! >> '{pids}'; printf 'hi\\303'"], leftover_grace=0.1)
+            self.assertEqual((p.code, p.leftover, p.timed_out, p.ok), (0, True, False, False))
+            self.assertTrue(p.out.startswith("hi"))
+        self.assertEqual((len(os.listdir(fd_dir)), threading.active_count()), before)
+
+    def test_a_leftover_that_never_stops_printing_is_still_bounded(self):
+        pids = os.path.join(tempfile.mkdtemp(), "pids")
+        self.addCleanup(_kill_recorded, pids)
+        t0 = time.monotonic()
+        p = run(["sh", "-c", f"yes & echo $! >> '{pids}'"], timeout=30, leftover_grace=0.2)
+        self.assertTrue(p.leftover)
+        self.assertLess(time.monotonic() - t0, 15)
+
+    def test_stdin_is_refused(self):
+        with self.assertRaises(ValueError):
+            run(["cat"], stdin="x", leftover_grace=1)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,9 @@ Judgment calls:
    executed even once. Dirty submodules abort the run outright - `git stash`
    does not recurse into them, so a suite that writes there destroys work with
    no stash to recover from. Warning about it afterwards is an obituary. XX
+6. A suite that exits but leaves a process holding its output is INVALID, even
+   when the output we did get looks complete. It may not be, and a process that
+   outlives the dirty run can change what the clean run sees.
 """
 
 from __future__ import annotations
@@ -39,6 +42,13 @@ from ..run import run, have
 from .. import gitutil as G
 
 CHECK = "baseline"
+
+# Seconds to wait for the suite's output pipe to close after the suite itself
+# has exited. Long enough for an honest straggler - a `tee`, a worker flushing,
+# a server handling SIGTERM, on a loaded machine - and the same 10s `docker
+# stop` allows. The cost, on purpose: a leftover that would have finished after
+# this but before the timeout used to get a verdict, and now gets INVALID.
+LEFTOVER_GRACE = 10
 
 # Interpreter/test-runner cache churn that changes on effectively every run
 # and whose invalidation the runtime itself owns (CPython re-checks source
@@ -139,6 +149,19 @@ def _toolchain() -> dict:
     return info
 
 
+def _leftover(tree: str, p) -> Result:
+    # Redirecting the process's output would also silence this, but it would
+    # still be alive during the clean run. So the advice is to stop it.
+    return Result.invalid(
+        CHECK,
+        f"suite exited {p.code} on the {tree} tree but left a process holding its output "
+        f"(waited {LEFTOVER_GRACE}s) - its output may be incomplete",
+        "make the suite stop every background process it starts (kill it and wait for it in "
+        "teardown). the leftover one is still running - stop it, then re-run",
+        data={"leftover_process": True, "stderr_tail": p.text()[-1500:]},
+    )
+
+
 def check(repo: str, suite_argv: list[str], timeout: int = 900, as_dict=None) -> Result:
     r = Result(check=CHECK)
 
@@ -192,9 +215,11 @@ def check(repo: str, suite_argv: list[str], timeout: int = 900, as_dict=None) ->
     # check. XX
     ignored_before = _ignored_snapshot(repo)
 
-    p1 = run(suite_argv, cwd=repo, timeout=timeout)
+    p1 = run(suite_argv, cwd=repo, timeout=timeout, leftover_grace=LEFTOVER_GRACE)
     if p1.timed_out:
         return Result.invalid(CHECK, f"suite timed out on the dirty tree after {timeout}s")
+    if p1.leftover:
+        return _leftover("dirty", p1)
     f_dirty = parse_failures(p1.text())
     if p1.code != 0 and not f_dirty:
         # Non-zero with nothing parseable == harness error. Do NOT call this a
@@ -273,7 +298,7 @@ def check(repo: str, suite_argv: list[str], timeout: int = 900, as_dict=None) ->
     p2 = None
     run_exc = None
     try:
-        p2 = run(suite_argv, cwd=repo, timeout=timeout)
+        p2 = run(suite_argv, cwd=repo, timeout=timeout, leftover_grace=LEFTOVER_GRACE)
     except BaseException as e:  # noqa: BLE001 - re-raised below, never swallowed
         run_exc = e
 
@@ -309,6 +334,8 @@ def check(repo: str, suite_argv: list[str], timeout: int = 900, as_dict=None) ->
 
     if p2.timed_out:
         return Result.invalid(CHECK, f"suite timed out on the clean tree after {timeout}s")
+    if p2.leftover:
+        return _leftover("clean", p2)
     f_clean = parse_failures(p2.text())
     if p2.code != 0 and not f_clean:
         return Result.invalid(
