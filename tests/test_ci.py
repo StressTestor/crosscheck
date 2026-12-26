@@ -7,6 +7,7 @@ deletion commit for why and for the sandbox design that went with it.)
 import json
 import os
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -368,6 +369,51 @@ class TestZizmorOutputMustParse(unittest.TestCase):
         self.assertTrue(zargvs, "zizmor never invoked")
         for argv in zargvs:
             self.assertIn("--color=never", argv, argv)
+
+
+class TestLineRegexes(unittest.TestCase):
+    def test_uses_forms(self):
+        for ln, want in (
+            ("      - uses: a/b@v1\n", "a/b@v1"),
+            ("uses: a/b@v1", "a/b@v1"),
+            ("\t-uses:a/b@v1", "a/b@v1"),
+            ("  -   uses:  'a/b@v1'  # pin", "a/b@v1"),
+            ('    uses: "a/b@v1"', "a/b@v1"),
+            ("  - - uses: a/b@v1", None),
+            ("  # uses: a/b@v1", None),
+            ("  - name: uses: a/b@v1", None),
+            ("  - uses:", None),
+        ):
+            with self.subTest(ln=ln):
+                m = ci._USES_RE.match(ln)
+                self.assertEqual(m and m.group(1), want)
+
+    def test_zizmor_summary_forms(self):
+        for out, want in (
+            ("No findings to report. Good job!", True),
+            ("\n\n \n  2 findings: 1 high", True),
+            ("1 finding (1 ignored)", True),
+            ("scanned\n\n\tNo findings to report", True),
+            ("found 2 findings", False),
+            ("2 findingsx", False),
+            ("\n\n", False),
+        ):
+            with self.subTest(out=out):
+                self.assertEqual(bool(ci._ZDONE_RE.search(out)), want)
+
+    def test_long_whitespace_is_linear(self):
+        # A workflow line and a scanner's output are both foreign text. These
+        # took over 15 seconds when quadratic and take milliseconds now. CPU
+        # time, so a loaded runner cannot fail it.
+        n = 64_000
+        for name, fn, text in (
+            ("uses: after spaces", ci._USES_RE.match, " " * (4 * n) + "x"),
+            ("zizmor blank lines", ci._ZDONE_RE.search, "\n" * n),
+        ):
+            with self.subTest(name):
+                start = time.process_time()
+                self.assertIsNone(fn(text))
+                self.assertLess(time.process_time() - start, 3.0)
 
 
 class TestDependencyAuditNeverFakesAScan(unittest.TestCase):
