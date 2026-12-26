@@ -47,6 +47,7 @@ crosscheck/
       ci.py               # Actions pins/permissions + SAST delegation + routing
       scope.py            # suffix-anchored host-in-scope matcher
       secrets.py          # aims gitleaks at drafts/evidence/vault-bound notes
+                          #   (2+ FILE args share one run over a dir of symlinks)
       vrp.py              # program eligibility BEFORE PoC effort
       enforce.py          # RUNS a local target: declared-vs-applied control parity
   policies/               # hand-transcribed program policy JSON (see its README)
@@ -55,7 +56,7 @@ crosscheck/
                           #   given KIND of work belongs on
   specs/                  # hand-written enforce specs + fixtures (see its README)
                           #   .redruns.json = proof each control has been seen to FAIL
-  tests/                  # unittest tests, incl. suite-wide detector + provenance invariants
+  tests/                  # unittest; tests, incl. suite-wide detector + provenance invariants
   install.sh              # ~/.local/bin/cc launcher + optional pre-push hook
 ```
 

@@ -9,6 +9,7 @@ import os
 import socket
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -265,6 +266,35 @@ class TestPrBranch(unittest.TestCase):
         self.assertEqual(prbranch.check(solo).code, EXIT_INVALID)
 
 
+class TestCoauthorParsing(unittest.TestCase):
+    def test_trailer_forms(self):
+        for body, want in (
+            ("fix\n\nCo-authored-by: A <A@b.c>", ["a@b.c"]),
+            ("\n\n \n\tco-authored-by: a <a@b.c>\nCO-AUTHORED-BY: d <d@e.f>\n", ["a@b.c", "d@e.f"]),
+            ("Co-authored-by: a <a@b.c>\nCo-authored-by: d <d@e.f", ["a@b.c"]),
+            ("Co-authored-by: a <> <a@b.c>", ["a@b.c"]),
+            ("Co-authored-by: a <a@\nb.c>", ["a@\nb.c"]),
+            ("see Co-authored-by: a <a@b.c>", []),
+            ("Co-authored-by: a <a@b.c", []),
+            ("", []),
+            (None, []),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(G._coauthors(body), want)
+
+    def test_hostile_commit_body_is_linear(self):
+        # Took over 15 seconds when quadratic, milliseconds now. CPU time, so a
+        # loaded runner cannot fail it.
+        n = 64_000
+        for name, body in (
+            ("unclosed angle brackets", "co-authored-by:" + "<" * n),
+            # The ">" keeps the blank lines inside the searched part of the body.
+            ("blank lines", "\n" * n + "x>"),
+        ):
+            with self.subTest(name):
+                start = time.process_time()
+                self.assertEqual(G._coauthors(body), [])
+                self.assertLess(time.process_time() - start, 3.0)
 class TestRemoteIsAskedOnlyWhenItMatters(unittest.TestCase):
     """<remote>/HEAD is unset, so the declared default is unknown locally.
 
