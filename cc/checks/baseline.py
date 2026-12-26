@@ -27,6 +27,9 @@ Judgment calls:
    executed even once. Dirty submodules abort the run outright - `git stash`
    does not recurse into them, so a suite that writes there destroys work with
    no stash to recover from. Warning about it afterwards is an obituary. XX
+6. A suite that exits but leaves a process holding its output is INVALID, even
+   when the output we did get looks complete. It may not be, and a process that
+   outlives the dirty run can change what the clean run sees.
 """
 
 from __future__ import annotations
@@ -39,6 +42,14 @@ from ..run import run, have
 from .. import gitutil as G
 
 CHECK = "baseline"
+
+# Seconds of silence to allow, once the suite itself has exited, before giving
+# up on a process that still holds its output pipe. Long enough for an honest
+# straggler - a `tee`, a worker flushing, a server handling SIGTERM, on a loaded
+# machine - and the same 10s `docker stop` allows. The cost, on purpose: a
+# straggler that goes quiet for longer and then finishes used to get a verdict,
+# and now gets INVALID. `--leftover-grace` is the way back.
+LEFTOVER_GRACE = 10
 
 # Interpreter/test-runner cache churn that changes on effectively every run
 # and whose invalidation the runtime itself owns (CPython re-checks source
@@ -158,7 +169,34 @@ def _toolchain() -> dict:
     return info
 
 
-def check(repo: str, suite_argv: list[str], timeout: int = 900, as_dict=None) -> Result:
+def _leftover(tree: str, p, timeout: int, grace: float) -> Result:
+    if p.timed_out:
+        # It printed (or the grace outlasted the timeout) all the way. The
+        # full wait is spent, so at least say what it was spent on.
+        why = (
+            f"suite timed out on the {tree} tree after {timeout}s: the suite itself exited, "
+            "but left a process holding its output"
+        )
+    else:
+        why = (
+            f"suite exited {p.code} on the {tree} tree but left a process holding its output "
+            f"(silent for {grace}s) - its output may be incomplete"
+        )
+    # Redirecting the process's output would also silence this, but it would
+    # still be alive during the clean run. So the advice is to stop it.
+    return Result.invalid(
+        CHECK,
+        why,
+        "make the suite stop every background process it starts (kill it and wait for it in "
+        "teardown). the leftover one may still be running - stop it, then re-run. if it finishes "
+        "by itself and is only slow, raise --leftover-grace",
+        data={"leftover_process": True, "stderr_tail": p.text()[-1500:]},
+    )
+
+
+def check(
+    repo: str, suite_argv: list[str], timeout: int = 900, as_dict=None, leftover_grace: float = LEFTOVER_GRACE
+) -> Result:
     r = Result(check=CHECK)
 
     if not suite_argv:
@@ -211,7 +249,9 @@ def check(repo: str, suite_argv: list[str], timeout: int = 900, as_dict=None) ->
     # check. XX
     ignored_before = _ignored_snapshot(repo)
 
-    p1 = run(suite_argv, cwd=repo, timeout=timeout)
+    p1 = run(suite_argv, cwd=repo, timeout=timeout, leftover_grace=leftover_grace)
+    if p1.leftover:
+        return _leftover("dirty", p1, timeout, leftover_grace)
     if p1.timed_out:
         return Result.invalid(CHECK, f"suite timed out on the dirty tree after {timeout}s")
     f_dirty = parse_failures(p1.text())
@@ -292,7 +332,7 @@ def check(repo: str, suite_argv: list[str], timeout: int = 900, as_dict=None) ->
     p2 = None
     run_exc = None
     try:
-        p2 = run(suite_argv, cwd=repo, timeout=timeout)
+        p2 = run(suite_argv, cwd=repo, timeout=timeout, leftover_grace=leftover_grace)
     except BaseException as e:  # noqa: BLE001 - re-raised below, never swallowed
         run_exc = e
 
@@ -326,6 +366,8 @@ def check(repo: str, suite_argv: list[str], timeout: int = 900, as_dict=None) ->
     if run_exc is not None:
         raise run_exc
 
+    if p2.leftover:
+        return _leftover("clean", p2, timeout, leftover_grace)
     if p2.timed_out:
         return Result.invalid(CHECK, f"suite timed out on the clean tree after {timeout}s")
     f_clean = parse_failures(p2.text())
